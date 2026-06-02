@@ -69,7 +69,7 @@ CHAR_UUID_TX        = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"  # Notify: ESP32 �
 CHAR_UUID_RX        = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"  # Write:  PC → ESP32
 
 SAMPLE_RATE_HZ  = 50           # Khớp với ESP32 (giảm từ 100 xuống 50 cho BLE)
-CALIB_SECONDS   = 5
+CALIB_SECONDS   = 3
 PLOT_WINDOW_S   = 15
 OUTPUT_DIR      = "recordings"
 
@@ -80,9 +80,10 @@ CLINICAL_ROLL_MAX  =  45.0
 CLINICAL_ROLL_MIN  = -45.0
 
 # Adaptive Madgwick
-BETA_MIN   = 0.006
-BETA_MAX   = 0.08
-ACCEL_THR  = 0.08
+BETA_MIN      = 0.02    # Tăng từ 0.006 → 0.02: accel correction không bao giờ tắt hoàn toàn
+BETA_MAX      = 0.08
+ACCEL_THR     = 0.08
+ZERO_VEL_THR  = 0.008   # rad/s — ngưỡng coi gyro = 0 để Zero Velocity Update (ZUPT)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -120,13 +121,22 @@ def validate_and_parse(line: str):
 # ADAPTIVE MADGWICK — giữ nguyên hoàn toàn
 # ══════════════════════════════════════════════════════════════
 class AdaptiveMadgwick:
-    def __init__(self, freq=100.0, beta_min=BETA_MIN, beta_max=BETA_MAX, accel_thr=ACCEL_THR):
-        self.freq   = freq
-        self.bmin   = beta_min
-        self.bmax   = beta_max
-        self.athr   = accel_thr
-        self.q      = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
-        self.beta   = beta_max
+    """
+    Madgwick filter với 2 cải tiến chống drift:
+    1. BETA_MIN tăng lên 0.02 — accel correction luôn đủ mạnh
+    2. ZUPT (Zero Velocity Update) — khi gyro gần 0, zero-out hoàn toàn
+       để ngăn bias tích lũy trong lúc sensor đứng yên
+    """
+    def __init__(self, freq=100.0, beta_min=BETA_MIN, beta_max=BETA_MAX,
+                 accel_thr=ACCEL_THR, zupt_thr=ZERO_VEL_THR):
+        self.freq     = freq
+        self.bmin     = beta_min
+        self.bmax     = beta_max
+        self.athr     = accel_thr
+        self.zupt_thr = zupt_thr
+        # Dùng list 4 float thay np.array → tránh allocation mỗi update
+        self.q        = [1.0, 0.0, 0.0, 0.0]
+        self.beta     = beta_max
 
     def _adapt_beta(self, ax, ay, az):
         dev       = abs(math.sqrt(ax*ax + ay*ay + az*az) - 1.0)
@@ -140,8 +150,16 @@ class AdaptiveMadgwick:
         beta = self.beta
         q0, q1, q2, q3 = self.q
 
+        # ZUPT: nếu gyro gần 0 trên cả 3 trục → sensor đứng yên
+        # Bỏ qua tích phân gyro, chỉ chạy accel correction
+        # Ngăn bias nhỏ tích lũy thành drift lớn theo thời gian
+        gyro_mag = math.sqrt(gx*gx + gy*gy + gz*gz)
+        if gyro_mag < self.zupt_thr:
+            gx = gy = gz = 0.0
+
         n = math.sqrt(ax*ax + ay*ay + az*az)
         if n < 1e-6:
+            # Accel không tin cậy — chỉ propagate gyro
             q0 += 0.5 * (-q1*gx - q2*gy - q3*gz) * dt
             q1 += 0.5 * ( q0*gx + q2*gz - q3*gy) * dt
             q2 += 0.5 * ( q0*gy - q1*gz + q3*gx) * dt
@@ -163,28 +181,30 @@ class AdaptiveMadgwick:
             q2 += (0.5*( q0*gy - q1*gz + q3*gx) - beta*s2) * dt
             q3 += (0.5*( q0*gz + q1*gy - q2*gx) - beta*s3) * dt
 
+        # Normalize — dùng scalar math thay vì numpy để tránh allocation
         qn = math.sqrt(q0*q0 + q1*q1 + q2*q2 + q3*q3)
-        self.q = np.array([q0/qn, q1/qn, q2/qn, q3/qn])
-        return self.q.copy()
+        self.q = [q0/qn, q1/qn, q2/qn, q3/qn]
+        return self.q[:]   # shallow copy đủ dùng
 
-    def get_q(self):   return self.q.copy()
-    def reset(self):   self.q = np.array([1.0, 0.0, 0.0, 0.0])
+    def get_q(self):   return self.q[:]
+    def reset(self):   self.q = [1.0, 0.0, 0.0, 0.0]
 
 
 # ══════════════════════════════════════════════════════════════
 # QUATERNION UTILITIES — giữ nguyên
 # ══════════════════════════════════════════════════════════════
 def q_inv(q):
-    return np.array([q[0], -q[1], -q[2], -q[3]])
+    # Conjugate = inverse với unit quaternion, dùng tuple tránh allocation
+    return (q[0], -q[1], -q[2], -q[3])
 
 def q_mul(q, r):
     q0,q1,q2,q3 = q; r0,r1,r2,r3 = r
-    return np.array([
+    return (
         q0*r0 - q1*r1 - q2*r2 - q3*r3,
         q0*r1 + q1*r0 + q2*r3 - q3*r2,
         q0*r2 - q1*r3 + q2*r0 + q3*r1,
         q0*r3 + q1*r2 - q2*r1 + q3*r0,
-    ])
+    )
 
 def q_to_euler(q):
     q0,q1,q2,q3 = q
@@ -194,8 +214,9 @@ def q_to_euler(q):
 
 def relative_pitch_roll(q_base, q_head):
     q_rel = q_mul(q_inv(q_base), q_head)
+    # Đảm bảo phần thực dương (canonical form) — tránh flip đột ngột 180°
     if q_rel[0] < 0:
-        q_rel = -q_rel
+        q_rel = (-q_rel[0], -q_rel[1], -q_rel[2], -q_rel[3])
     return q_to_euler(q_rel)
 
 
@@ -203,19 +224,39 @@ def relative_pitch_roll(q_base, q_head):
 # SENSOR PIPELINE — giữ nguyên
 # ══════════════════════════════════════════════════════════════
 class SensorPipeline:
+    """
+    Pipeline với online gyro bias tracking:
+    - Trong lúc ZUPT (sensor đứng yên), cập nhật bias liên tục
+      bằng EMA (exponential moving average) với alpha rất nhỏ
+    - Bias bám theo nhiệt độ và điều kiện môi trường thay đổi
+    - Không làm lệch bias trong lúc sensor đang chuyển động
+    """
+    BIAS_ALPHA = 2e-4   # EMA alpha cho bias update khi ZUPT — đủ chậm để không bị noisy
+
     def __init__(self, freq=100.0):
         self.madgwick   = AdaptiveMadgwick(freq=freq)
-        self.gyro_bias  = np.zeros(3)
+        self.gyro_bias  = [0.0, 0.0, 0.0]
         self.last_ts_us = None
 
     def process(self, gx, gy, gz, ax, ay, az, ts_us: float):
+        # Trừ bias tích lũy
         gx -= self.gyro_bias[0]
         gy -= self.gyro_bias[1]
         gz -= self.gyro_bias[2]
+
+        # Online bias update: chỉ chạy khi ZUPT (gyro gần 0)
+        # EMA cực chậm → bias tracking mà không làm nhiễu chuyển động thật
+        gyro_mag = math.sqrt(gx*gx + gy*gy + gz*gz)
+        if gyro_mag < ZERO_VEL_THR:
+            a = self.BIAS_ALPHA
+            self.gyro_bias[0] += a * gx
+            self.gyro_bias[1] += a * gy
+            self.gyro_bias[2] += a * gz
+
         dt = None
         if self.last_ts_us is not None:
             raw_dt = (ts_us - self.last_ts_us) * 1e-6
-            if 0.005 <= raw_dt <= 0.1:   # Nới rộng hơn vì 50Hz (dt ~0.02)
+            if 0.005 <= raw_dt <= 0.1:
                 dt = raw_dt
         self.last_ts_us = ts_us
         return self.madgwick.update(gx, gy, gz, ax, ay, az, dt)
@@ -597,7 +638,9 @@ def main():
             q2_adj = q_mul(q_inv(qr2), q2)
             rp, rr = relative_pitch_roll(q1_adj, q2_adj)
 
-            tn = time.time() - t0
+            # Dùng timestamp từ ESP32 (µs) thay time.time()
+            # → không bị jitter từ Windows scheduler, đơn vị nhất quán
+            tn = ts_us * 1e-6   # chuyển µs → s
             t_b.append(tn); p_b.append(rp); r_b.append(rr)
 
             rows.append({
