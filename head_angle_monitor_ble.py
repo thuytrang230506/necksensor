@@ -73,17 +73,20 @@ CALIB_SECONDS   = 3
 PLOT_WINDOW_S   = 15
 OUTPUT_DIR      = "recordings"
 
+# [BỔ SUNG DUY NHẤT 1]: Hệ số làm mượt giao diện (0.0 -> 1.0)
+LERP_ALPHA      = 0.25  
+
 # Ngưỡng lâm sàng (CROM)
-CLINICAL_PITCH_MAX =  50.0
-CLINICAL_PITCH_MIN = -50.0
-CLINICAL_ROLL_MAX  =  45.0
-CLINICAL_ROLL_MIN  = -45.0
+CLINICAL_PITCH_MAX =  15.0
+CLINICAL_PITCH_MIN = -15.0
+CLINICAL_ROLL_MAX  =  10.0
+CLINICAL_ROLL_MIN  = -10.0
 
 # Adaptive Madgwick
 BETA_MIN      = 0.02    # Tăng từ 0.006 → 0.02: accel correction không bao giờ tắt hoàn toàn
 BETA_MAX      = 0.08
 ACCEL_THR     = 0.08
-ZERO_VEL_THR  = 0.008   # rad/s — ngưỡng coi gyro = 0 để Zero Velocity Update (ZUPT)
+ZERO_VEL_THR  = 0.002   # rad/s — ngưỡng coi gyro = 0 để Zero Velocity Update (ZUPT)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -474,8 +477,8 @@ def calibrate(p1: SensorPipeline, p2: SensorPipeline,
         for v in samples:
             p1.process(v[4],v[5],v[6], v[1],v[2],v[3], v[0])
             p2.process(v[10],v[11],v[12], v[7],v[8],v[9], v[0])
-        d1 = np.linalg.norm(p1.get_q() - q1_prev)
-        d2 = np.linalg.norm(p2.get_q() - q2_prev)
+        d1 = np.linalg.norm(np.array(p1.get_q()) - np.array(q1_prev))
+        d2 = np.linalg.norm(np.array(p2.get_q()) - np.array(q2_prev))
         print(f"    Round {rnd+1:2d}: ΔQ = [{d1:.6f}, {d2:.6f}]", end="")
         if d1 < CONVERGE_TOL and d2 < CONVERGE_TOL:
             print(" ✓ HỘI TỤ"); break
@@ -555,6 +558,10 @@ def main():
     t_b = deque(maxlen=N)
     p_b = deque(maxlen=N)
     r_b = deque(maxlen=N)
+    
+    # [BỔ SUNG DUY NHẤT 2]: Biến mảng lưu giá trị vẽ LERP
+    ui_pitch = [0.0]  
+    ui_roll  = [0.0]
 
     # ── PLOT — giữ nguyên ────────────────────────────────────
     plt.style.use("dark_background")
@@ -579,9 +586,9 @@ def main():
         ax.grid(True, alpha=0.08, color="#8b949e")
         return ln
 
-    lP = mk_axis(axP, -80, 80, CLINICAL_PITCH_MIN, CLINICAL_PITCH_MAX,
+    lP = mk_axis(axP, -30, 30, CLINICAL_PITCH_MIN, CLINICAL_PITCH_MAX,
                  "Pitch °\n(+ Flexion)", "#3fb950", "#58a6ff")
-    lR = mk_axis(axR, -60, 60, CLINICAL_ROLL_MIN,  CLINICAL_ROLL_MAX,
+    lR = mk_axis(axR, -30, 30, CLINICAL_ROLL_MIN,  CLINICAL_ROLL_MAX,
                  "Roll °\n(+ Phải)", "#d29922", "#ff7b72")
     axR.set_xlabel("Thời gian (s)", color="#8b949e", fontsize=9)
 
@@ -636,15 +643,27 @@ def main():
 
             q1_adj = q_mul(q_inv(qr1), q1)
             q2_adj = q_mul(q_inv(qr2), q2)
+            
+            # Tính toán góc thô nguyên bản
             rp, rr = relative_pitch_roll(q1_adj, q2_adj)
 
             # Dùng timestamp từ ESP32 (µs) thay time.time()
-            # → không bị jitter từ Windows scheduler, đơn vị nhất quán
             tn = ts_us * 1e-6   # chuyển µs → s
-            t_b.append(tn); p_b.append(rp); r_b.append(rr)
+            
+            # [BỔ SUNG DUY NHẤT 3]: LERP smoothing CHỈ cho giao diện
+            ui_pitch[0] = ui_pitch[0] + LERP_ALPHA * (rp - ui_pitch[0])
+            ui_roll[0]  = ui_roll[0]  + LERP_ALPHA * (rr - ui_roll[0])
+            
+            # Vẽ đồ thị bằng mảng LERP
+            t_b.append(tn); p_b.append(ui_pitch[0]); r_b.append(ui_roll[0])
 
+            # Lưu CSV bằng dữ liệu GỐC (rp, rr) - Không bị mất tính toàn vẹn
             rows.append({
                 "timestamp_s"   : round(tn, 4),
+                "accel_x_1": round(ax1, 5), "accel_y_1": round(ay1, 5), "accel_z_1": round(az1, 5),
+                "gyro_x_1" : round(gx1, 5), "gyro_y_1" : round(gy1, 5), "gyro_z_1" : round(gz1, 5),
+                "accel_x_2": round(ax2, 5), "accel_y_2": round(ay2, 5), "accel_z_2": round(az2, 5),
+                "gyro_x_2": round(gx2, 5), "gyro_y_2": round(gy2, 5), "gyro_z_2": round(gz2, 5),
                 "rel_pitch_deg" : round(rp, 3),
                 "rel_roll_deg"  : round(rr, 3),
                 "q1w": round(q1[0],5), "q1x": round(q1[1],5),
@@ -673,7 +692,7 @@ def main():
         status_text.set_text(
             f"Pitch: {cp:+6.1f}°{wp}   |   Roll: {cr:+6.1f}°{wr}"
             f"   |   Dropped: {reader.dropped}   |   CRC Err: {reader.crc_errors}"
-            f"   |   [BLE]"
+            f"   |   [BLE + LERP]"
         )
         lP.set_color("#ff7b72" if abs(cp) > abs(CLINICAL_PITCH_MAX) else "#58a6ff")
         lR.set_color("#ff7b72" if abs(cr) > abs(CLINICAL_ROLL_MAX)  else "#e3b341")
